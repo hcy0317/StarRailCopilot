@@ -9,9 +9,10 @@ from module.base.button import ClickButton
 from module.base.decorator import run_once, set_cached_property
 from module.base.timer import Timer
 from module.base.utils import area_center, area_limit, area_offset, color_similarity_2d, crop, image_size
+from module.exception import RequestHumanTakeover
 from module.logger import logger
 from module.ocr.ocr import Ocr, OcrResultButton
-from module.ocr.utils import merge_result_button, split_and_pair_button_attr
+from module.ocr.utils import area_cross_area, merge_result_button, pair_buttons, split_and_pair_button_attr
 from module.ui.draggable_list import DraggableList
 from module.ui.switch import Switch
 from tasks.base.page import page_guide
@@ -287,6 +288,42 @@ class DraggableDungeonList(DraggableList):
             relative_area=relative_area
         ))
 
+    def _paired_weekly_button(self, dungeon: DungeonList, keywords):
+        """Match a weekly action using the original OCR rectangles."""
+        rows = [row for row in self.cur_buttons if isinstance(row.matched_keyword, DungeonList)]
+        buttons = [row for row in self.cur_buttons if row.matched_keyword in keywords]
+        pairs = []
+        for row in rows:
+            below = [button for button in buttons if area_center(button.area)[1] >= area_center(row.area)[1]]
+            pairs.extend(pair_buttons([row], below, relative_area=(0, -40, 1280, 120)))
+        for row, button in pairs:
+            if row.matched_keyword != dungeon:
+                continue
+            if any(
+                    other.matched_keyword != dungeon
+                    and area_cross_area(other_button.area, button.area, thres_x=0, thres_y=0)
+                    for other, other_button in pairs
+            ):
+                logger.warning(f'Ambiguous dungeon entrance for {dungeon}')
+                continue
+            if area_center(button.area)[1] < area_center(row.area)[1]:
+                continue
+            area = area_limit(button.area, OCR_DUNGEON_TELEPORT.area)
+            if area[0] >= area[2] or area[1] >= area[3]:
+                continue
+            entrance = copy(row)
+            entrance.button = button.area
+            return entrance
+        return None
+
+    def paired_entrance(self, dungeon: DungeonList):
+        return self._paired_weekly_button(
+            dungeon, (KEYWORDS_DUNGEON_ENTRANCE.Enter, KEYWORDS_DUNGEON_ENTRANCE.Teleport)
+        )
+
+    def paired_navigation(self, dungeon: DungeonList):
+        return self._paired_weekly_button(dungeon, (KEYWORDS_DUNGEON_ENTRANCE.Navigate,))
+
 
 DUNGEON_LIST = DraggableDungeonList(
     'DungeonList', keyword_class=[DungeonList, DungeonEntrance, MapPlane],
@@ -410,6 +447,57 @@ class DungeonUIList(UI):
 
         return True
 
+    def _dungeon_insight_echo(self, dungeon: DungeonList):
+        """Find a weekly boss without assuming the order of the displayed rows."""
+        logger.hr('Dungeon insight (weekly)', level=2)
+        DUNGEON_LIST.search_button = OCR_DUNGEON_LIST
+        DUNGEON_LIST.target_dungeon = dungeon
+        DUNGEON_LIST.check_row_order = False
+        DUNGEON_LIST.limit_entrance = False
+        self.device.click_record_clear()
+
+        # Recent bosses can be pinned above older entries, so scan in both directions.
+        for direction in ('down', 'up'):
+            previous = None
+            unchanged = 0
+            empty_reads = 0
+            for step in range(21):
+                DUNGEON_LIST.load_rows(main=self)
+                if DUNGEON_LIST.paired_entrance(dungeon) is not None:
+                    return True
+                if DUNGEON_LIST.paired_navigation(dungeon) is not None:
+                    logger.error(f'Trying to enter dungeon {dungeon}, but teleport is not unlocked')
+                    return False
+
+                rows = tuple(
+                    (row.matched_keyword.name, tuple(round(value / 10) for value in row.area))
+                    for row in DUNGEON_LIST.cur_buttons
+                    if isinstance(row.matched_keyword, DungeonList)
+                )
+                if not rows:
+                    empty_reads += 1
+                    if empty_reads >= 3:
+                        logger.error('Unable to read the weekly dungeon list')
+                        return False
+                    self.device.screenshot()
+                    continue
+                empty_reads = 0
+                unchanged = unchanged + 1 if rows == previous else 0
+                if unchanged >= 2 or step == 20:
+                    break
+                previous = rows
+                DUNGEON_LIST.drag_page(direction, main=self, vector=(0.35, 0.5))
+                # This bounded scan can legitimately require more than the normal click limit.
+                self.device.click_record_remove(f'{DUNGEON_LIST.name}_DRAG')
+                self.dungeon_list_wait_list_end(skip_first_screenshot=False)
+                self.wait_until_stable(
+                    DUNGEON_LIST.search_button, timer=Timer(0, count=0),
+                    timeout=Timer(1.5, count=5)
+                )
+
+        logger.error(f'Failed to find a visible entrance for {dungeon}')
+        return False
+
     def _dungeon_insight_sort(self, dungeon: DungeonList):
         """
         Insight a dungeon using sorter and plain drag, reset list on error
@@ -468,11 +556,14 @@ class DungeonUIList(UI):
             in: page_guide, Survival_Index, nav including dungeon
             out: page_guide, Survival_Index, nav including dungeon, dungeon insight
         """
+        if dungeon.is_Echo_of_War:
+            if not self._dungeon_insight_echo(dungeon):
+                raise RequestHumanTakeover(f'Cannot find a visible entrance for {dungeon}')
+            return True
         if dungeon.is_Calyx_Crimson or dungeon.is_Stagnant_Shadow:
             # Having dungeon sorting and early access
-            self._dungeon_insight_sort(dungeon)
-        else:
-            self._dungeon_insight_index(dungeon)
+            return self._dungeon_insight_sort(dungeon)
+        return self._dungeon_insight_index(dungeon)
 
     def _dungeon_enter(self, dungeon, enter_check_button=COMBAT_PREPARE, skip_first_screenshot=True):
         """
@@ -483,6 +574,7 @@ class DungeonUIList(UI):
         logger.hr('Dungeon enter', level=2)
         DUNGEON_LIST.target_dungeon = dungeon
         skip_first_load = skip_first_screenshot
+        missing_entrance = 0
 
         @run_once
         def screenshot_interval_set():
@@ -517,17 +609,24 @@ class DungeonUIList(UI):
                     skip_first_load = False
                 else:
                     DUNGEON_LIST.load_rows(main=self)
-                entrance = DUNGEON_LIST.keyword2button(dungeon)
+                if dungeon.is_Echo_of_War:
+                    entrance = DUNGEON_LIST.paired_entrance(dungeon)
+                else:
+                    entrance = DUNGEON_LIST.keyword2button(dungeon)
                 if entrance is not None:
-                    # Avoid clicking the soring button
+                    missing_entrance = 0
+                    # Avoid clicking the sorting button.
                     entrance.button = area_limit(entrance.button, OCR_DUNGEON_TELEPORT.area)
                     self.device.click(entrance)
                     screenshot_interval_set()
                     self.interval_reset(page_guide.check_button)
                     continue
-                else:
-                    logger.warning(f'Cannot find dungeon entrance of {dungeon}')
-                    continue
+
+                missing_entrance += 1
+                logger.warning(f'Cannot find dungeon entrance of {dungeon}')
+                if dungeon.is_Echo_of_War and missing_entrance >= 3:
+                    raise RequestHumanTakeover(f'Cannot find a visible entrance for {dungeon}')
+                continue
 
         self.device.screenshot_interval_set()
 
