@@ -1,8 +1,11 @@
+import json
 import unittest
 from collections import deque
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from module.config.config_generated import GeneratedConfig
 from module.device.device import Device
 from module.exception import RequestHumanTakeover
 from module.ocr.ocr import OcrResultButton
@@ -50,9 +53,51 @@ class FakeDungeonUI(llist.DungeonUIList):
 
 
 class TestDungeonEntranceCompatibility(unittest.TestCase):
+    def test_moon_of_indulgence_weekly_keyword(self):
+        target = KEYWORDS_DUNGEON_LIST.Echo_of_War_Moon_of_Indulgence
+        self.assertEqual((target.dungeon_id, target.plane_id), (1310, 2057101))
+        self.assertTrue(target.is_Echo_of_War)
+        self.assertIs(DungeonList.find_dungeon_id(1310), target)
+        self.assertIs(DungeonList.find('贪欢的月亮', lang='cn'), target)
+        self.assertIs(DungeonList.find('Moon of Indulgence', lang='en'), target)
+        self.assertFalse(hasattr(KEYWORDS_DUNGEON_LIST, 'Moon_of_Indulgence'))
+        dungeons = [value for value in vars(KEYWORDS_DUNGEON_LIST).values()
+                    if isinstance(value, DungeonList)]
+        ids = sorted(d.id for d in dungeons)
+        self.assertEqual(ids, list(range(1, len(dungeons) + 1)))
+        for dungeon in dungeons:
+            if dungeon.is_Echo_of_War:
+                self.assertIs(DungeonList.find(dungeon.id), dungeon)
+
+    def test_moon_of_indulgence_weekly_config_and_translations(self):
+        root = Path(__file__).resolve().parents[1]
+        weekly = 'Echo_of_War_Moon_of_Indulgence'
+        echo_of_war = [d.name for d in DungeonList.instances.values() if d.is_Echo_of_War]
+        latest = echo_of_war[0]
+        self.assertEqual(KEYWORDS_DUNGEON_LIST.Echo_of_War_Moon_of_Indulgence.name, weekly)
+        template = json.loads((root / 'config/template.json').read_text(encoding='utf-8'))
+        args = json.loads((root / 'module/config/argument/args.json').read_text(encoding='utf-8'))
+        selector = args['Weekly']['Weekly']['Name']
+        self.assertEqual(template['Weekly']['Weekly']['Name'], latest)
+        self.assertEqual(selector['value'], latest)
+        self.assertEqual(GeneratedConfig.Weekly_Name, latest)
+        self.assertEqual(selector['option'], echo_of_war)
+        self.assertIn(weekly, selector['option'])
+        self.assertIn('Echo_of_War_The_Comedy_of_Doom', selector['option'])
+
+        for locale in ('en-US', 'es-ES', 'ja-JP', 'zh-CN', 'zh-TW'):
+            with self.subTest(locale=locale):
+                path = root / 'module/config/i18n' / f'{locale}.json'
+                messages = json.loads(path.read_text(encoding='utf-8'))
+                source = messages['Planner']['Item_Ravenous_Baby_Tooth']['name']
+                weekly_label = messages['Weekly']['Name'][weekly]
+                self.assertTrue(source)
+                self.assertNotEqual(source, 'Unknown_Dungeon_Come_From')
+                self.assertEqual(source, weekly_label)
+
     def test_weekly_scrolls_down_until_the_target_entrance_is_visible(self):
         first = KEYWORDS_DUNGEON_LIST.Echo_of_War_Destruction_Beginning
-        second = KEYWORDS_DUNGEON_LIST.Moon_of_Indulgence
+        second = KEYWORDS_DUNGEON_LIST.Echo_of_War_Moon_of_Indulgence
         target = KEYWORDS_DUNGEON_LIST.Echo_of_War_The_Comedy_of_Doom
         enter = KEYWORDS_DUNGEON_ENTRANCE.Enter
 
@@ -282,7 +327,6 @@ class TestDungeonEntranceCompatibility(unittest.TestCase):
         self.assertEqual(device.clicks, [])
 
     def test_visible_paired_entrance_is_clicked(self):
-        target = KEYWORDS_DUNGEON_LIST.Echo_of_War_The_Comedy_of_Doom
         enter = KEYWORDS_DUNGEON_ENTRANCE.Enter
 
         class ClickDevice(FakeDevice):
@@ -314,25 +358,29 @@ class TestDungeonEntranceCompatibility(unittest.TestCase):
             def interval_reset(self, *args):
                 pass
 
-        def ocr_results(ocr, image, keyword_classes):
-            return [
-                ocr_row(target, (590, 455, 691, 478)),
-                ocr_row(enter, (1092, 528, 1132, 551)),
-            ]
+        for target in (KEYWORDS_DUNGEON_LIST.Echo_of_War_The_Comedy_of_Doom,
+                       KEYWORDS_DUNGEON_LIST.Echo_of_War_Moon_of_Indulgence):
+            with self.subTest(target=target.name):
+                def ocr_results(ocr, image, keyword_classes, expected=target):
+                    return [
+                        ocr_row(KEYWORDS_DUNGEON_LIST.Echo_of_War_Destruction_Beginning, (590, 304, 693, 328)),
+                        ocr_row(enter, (1092, 378, 1132, 401)),
+                        ocr_row(expected, (590, 455, 691, 478)),
+                        ocr_row(enter, (1092, 528, 1132, 551)),
+                    ]
 
-        device = ClickDevice()
-        ui = EnterUI(device)
-        dungeon_list = llist.DraggableDungeonList(
-            'DungeonList', keyword_class=[DungeonList, DungeonEntrance, MapPlane],
-            ocr_class=llist.OcrDungeonList, search_button=llist.OCR_DUNGEON_LIST,
-        )
-        dungeon_list.target_dungeon = target
-        with patch.object(llist, 'DUNGEON_LIST', dungeon_list), \
-                patch.object(llist.OcrDungeonList, 'matched_ocr', new=ocr_results):
-            dungeon_list.load_rows(main=ui)
-            ui._dungeon_enter(target)
+                device = ClickDevice()
+                ui = EnterUI(device)
+                dungeon_list = llist.DraggableDungeonList(
+                    'DungeonList', keyword_class=[DungeonList, DungeonEntrance, MapPlane],
+                    ocr_class=llist.OcrDungeonList, search_button=llist.OCR_DUNGEON_LIST,
+                )
+                with patch.object(llist, 'DUNGEON_LIST', dungeon_list), \
+                        patch.object(llist.OcrDungeonList, 'matched_ocr', new=ocr_results):
+                    self.assertTrue(ui.dungeon_insight(target))
+                    ui._dungeon_enter(target)
 
-        self.assertEqual(device.clicks, [(1092, 528, 1132, 551)])
+                self.assertEqual(device.clicks, [(1092, 528, 1132, 551)])
 
     def test_weekly_search_reverses_at_the_end_of_the_list(self):
         other = KEYWORDS_DUNGEON_LIST.Echo_of_War_Destruction_Beginning
